@@ -129,7 +129,7 @@ vet: ## Run go vet against code.
 
 .PHONY: test
 test: manifests generate fmt vet setup-envtest test-tracing ## Run tests.
-	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
+	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test ./... -coverprofile cover.out
 
 .PHONY: test-tracing
 test-tracing: ## Run tracing package tests.
@@ -629,14 +629,26 @@ e2e-teardown: e2e-cleanup-resources undeploy e2e-uninstall-certmanager
 # run e2e tests
 
 .PHONY: test-e2e
-test-e2e: manifests generate fmt vet ## Run the e2e tests, no setup and teardown.  Expects the operator to be deployed.
-	@echo "Running e2e tests (assumes infrastructure is already set up)..."
-	go test ./test/e2e/ -v -ginkgo.v
+# Run on a disposable cluster with the operator deployed and OLM/catalogs prepared.
+# Remove the manual installation before handing ownership to OLM.
+test-e2e: manifests generate fmt vet ## Run integration, HA and upgrade E2E partitions sequentially.
+	$(MAKE) test-e2e-integration
+	$(MAKE) test-e2e-ha
+	$(MAKE) e2e-prepare-upgrade
+	$(MAKE) test-e2e-upgrade
+
+.PHONY: test-e2e-integration
+test-e2e-integration: manifests generate fmt vet ## Run the integration E2E partition.
+	go test -count=1 -tags=integration ./test/e2e/ -v -ginkgo.v -timeout 30m
+
+.PHONY: test-e2e-ha
+test-e2e-ha: manifests generate fmt vet ## Run the HA E2E partition, restoring the original replica count.
+	go test -count=1 -tags=ha ./test/e2e/ -v -ginkgo.v -timeout 30m
 
 .PHONY: test-e2e-full
 test-e2e-full: manifests generate fmt vet e2e-setup ## Run e2e tests with setup and teardown
 	@echo "Running e2e tests with full infrastructure setup..."
-	go test ./test/e2e/ -v -ginkgo.v; \
+	go test -count=1 -tags=integration ./test/e2e/ -v -ginkgo.v -timeout 30m; \
 	TEST_RESULT=$$?; \
 	$(MAKE) e2e-teardown; \
 	exit $$TEST_RESULT
@@ -644,7 +656,7 @@ test-e2e-full: manifests generate fmt vet e2e-setup ## Run e2e tests with setup 
 .PHONY: test-e2e-ci
 test-e2e-ci: manifests generate fmt vet e2e-setup ## Run the e2e tests, with setup.  No teardown as the CI workflow will throw away kind
 	@echo "Running e2e tests with infrastructure setup for CI..."
-	go test ./test/e2e/ -v -ginkgo.v
+	go test -count=1 -tags=integration ./test/e2e/ -v -ginkgo.v -timeout 30m
 
 ##@ OLM E2E Test Infrastructure
 
@@ -675,5 +687,12 @@ e2e-olm-teardown: ## Tear down OLM e2e test environment
 .PHONY: test-e2e-olm
 test-e2e-olm: manifests generate fmt vet ## Run OLM upgrade e2e tests
 	@echo "Running OLM upgrade e2e tests..."
-	go test ./test/e2e-olm/ -v -ginkgo.v -timeout 20m
+	go test -count=1 -tags=upgrade ./test/e2e-olm/ -v -ginkgo.v -timeout 20m
 
+.PHONY: test-e2e-upgrade
+test-e2e-upgrade: test-e2e-olm ## Run the upgrade E2E partition.
+
+.PHONY: e2e-prepare-upgrade
+e2e-prepare-upgrade: kustomize ## Remove the manual operator installation before OLM tests.
+	$(KUSTOMIZE) build config/overlays/production | $(KUBECTL) delete --ignore-not-found=true --timeout=120s -f -
+	$(MAKE) e2e-setup-namespaces
